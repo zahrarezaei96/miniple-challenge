@@ -170,6 +170,22 @@ def parse_args():
         default=10_000_000,
         help="Warm up linearly for this many predicted tokens before holding the peak LR stable",
     )
+    p.add_argument(
+        "--cooldown-shape",
+        choices=("linear", "1-sqrt"),
+        default="linear",
+        help="WSD cooldown shape: linear (assignment control) or 1-sqrt",
+    )
+    p.add_argument("--value-residual", action="store_true",
+                   help="mix the first layer's attention values into later layers (learned, init = control)")
+    p.add_argument("--unet-skips", action="store_true",
+                   help="U-Net style learned skips from first-half to second-half layers (init = control)")
+    p.add_argument("--gated-attention", action="store_true",
+                   help="elementwise sigmoid gate on the attention output (zero-init = control)")
+    p.add_argument("--ln-scaling", action="store_true",
+                   help="scale each layer's pre-norm output by 1/sqrt(layer index)")
+    p.add_argument("--cautious-wd", action="store_true",
+                   help="Muon weight decay only where parameter and update share a sign")
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--beta1", type=float, default=0.9)
     p.add_argument("--beta2", type=float, default=0.95)
@@ -259,11 +275,15 @@ def make_optimizer(model: nn.Module, args, device: torch.device):
         weight_decay=args.weight_decay, betas=(args.beta1, args.beta2),
         momentum=args.muon_momentum, ns_steps=args.muon_ns_steps,
         compile_ns=args.compile and device.type == "cuda",
+        cautious_weight_decay=args.cautious_wd,
     )
     for group in opt.param_groups:
         print(f"optimizer {group['kind']}: {sum(p.numel() for p in group['params']):,} "
               f"parameters; peak_lr={group['initial_lr']}; decay={group['weight_decay']}")
     return opt
+
+
+COOLDOWN_SHAPES = ("linear", "1-sqrt")
 
 
 def wsd_lr(
@@ -272,8 +292,11 @@ def wsd_lr(
     stage1_steps: int,
     base_lr: float,
     warmup_steps: int,
+    cooldown_shape: str = "linear",
 ) -> float:
-    """Warmup -> Stable -> linear Decay to zero."""
+    """Warmup -> Stable -> Decay to zero (linear or 1-sqrt)."""
+    if cooldown_shape not in COOLDOWN_SHAPES:
+        raise ValueError(f"Unknown cooldown shape {cooldown_shape!r}; choose from {COOLDOWN_SHAPES}")
     warmup_steps = max(1, int(warmup_steps))
 
     if step < warmup_steps:
@@ -288,6 +311,8 @@ def wsd_lr(
     if decay_steps == 1:
         return 0.0
     frac = min(1.0, decay_index / (decay_steps - 1))
+    if cooldown_shape == "1-sqrt":
+        return base_lr * (1.0 - math.sqrt(frac))
     return base_lr * (1.0 - frac)
 
 
@@ -510,7 +535,15 @@ def main():
         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
     else:
-        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
+        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len,
+                            value_residual=args.value_residual, unet_skips=args.unet_skips,
+                            gated_attention=args.gated_attention, ln_scaling=args.ln_scaling)
+    arch = ("value_residual", "unet_skips", "gated_attention", "ln_scaling")
+    if any(getattr(cfg, f) != getattr(args, f) for f in arch):
+        raise ValueError(
+            "Architecture flags differ from the checkpoint: "
+            + ", ".join(f"{f}: checkpoint={getattr(cfg, f)} current={getattr(args, f)}" for f in arch)
+        )
     cfg.attn_backend = args.attn
     cfg.loss_backend = args.loss_backend
     cfg.gradient_checkpointing = args.grad_checkpointing
@@ -523,6 +556,9 @@ def main():
     )
     print(f"position encoding: local=RoPE; global={'NoPE' if cfg.global_nope else 'RoPE'}")
     print(f"attention layout: {cfg.attention_pattern}")
+    print(f"value residual: {cfg.value_residual}; U-Net skips: {cfg.unet_skips}; "
+          f"gated attention: {cfg.gated_attention}; LN scaling: {cfg.ln_scaling}; "
+          f"cautious WD: {args.cautious_wd}")
     print(f"attention windows: local={cfg.local_window}; global/context={cfg.max_seq_len}")
     print(f"learned attention sinks: {cfg.n_layers * cfg.n_heads} (one logit per head)")
 
@@ -635,6 +671,8 @@ def main():
         "warmup_steps": warmup_steps,
         "warmup_scheduled_tokens": warmup_scheduled_tokens,
         "lr": args.lr,
+        "cooldown_shape": args.cooldown_shape,
+        "cautious_wd": args.cautious_wd,
         "sampled_softmax": args.sampled_softmax,
         "full_softmax_at_decay": args.full_softmax_at_decay,
         "data_mix_patterns": {
@@ -657,6 +695,7 @@ def main():
         f"requested {decay_tokens:,})"
     )
     print(f"total:   {total_steps:,} steps ({total_scheduled_tokens:,} predicted tokens)")
+    print(f"cooldown shape: {args.cooldown_shape}")
     print(
         f"warmup:  {warmup_steps:,} steps ({warmup_scheduled_tokens:,} predicted tokens; "
         f"requested {args.warmup_tokens:,}) -> peak LR {args.lr:.2e}"
@@ -725,6 +764,15 @@ def main():
                         f"current={schedule[key]}. Keep micro-batch, grad-accum, sequence length, "
                         "token budgets, and warmup unchanged when resuming/branching."
                     )
+            # v1: cooldown shape may change only before the cooldown starts
+            if (ckpt_schedule.get("cooldown_shape", "linear") != args.cooldown_shape
+                    and int(ckpt["step"]) + 1 > stage1_steps):
+                raise ValueError(
+                    f"Resume cooldown-shape mismatch: checkpoint={ckpt_schedule.get('cooldown_shape', 'linear')}, "
+                    f"current={args.cooldown_shape}. Keep --cooldown-shape unchanged after the cooldown has started."
+                )
+            if bool(ckpt_schedule.get("cautious_wd", False)) != args.cautious_wd:
+                raise ValueError("Resume --cautious-wd mismatch; keep the optimizer setting unchanged")
             ckpt_lr = float(ckpt_schedule.get("lr", float("nan")))
             if not math.isclose(ckpt_lr, float(schedule["lr"]), rel_tol=0.0, abs_tol=1e-12):
                 raise ValueError(
@@ -795,6 +843,7 @@ def main():
             stage1_steps,
             1.0,
             warmup_steps,
+            args.cooldown_shape,
         )
         lr = args.lr * lr_factor
         for group in optimizer.param_groups:

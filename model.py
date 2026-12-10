@@ -65,6 +65,11 @@ class MiniPLEConfig:
 
     gradient_checkpointing: bool = False
 
+    value_residual: bool = False  # v2: reuse first-layer values in later layers
+    unet_skips: bool = False  # v2: skips from first half to second half
+    gated_attention: bool = False  # v3: gate on attention output
+    ln_scaling: bool = False  # v3 pilot (not used): scale norm by 1/sqrt(layer)
+
     @classmethod
     def from_checkpoint(cls, config: dict) -> "MiniPLEConfig":
         if config.get("architecture_version") != 2:
@@ -94,6 +99,9 @@ class MiniPLEConfig:
             raise ValueError("attention_pattern must contain one L or G per layer")
         if not isinstance(self.global_nope, bool):
             raise ValueError("global_nope must be a boolean")
+        for flag in ("value_residual", "unet_skips", "gated_attention", "ln_scaling"):
+            if not isinstance(getattr(self, flag), bool):
+                raise ValueError(f"{flag} must be a boolean")
         if self.attn_backend not in {"auto", "flash", "sdpa"}:
             raise ValueError("attn_backend must be one of: auto, flash, sdpa")
         if self.loss_backend not in {"auto", "torch", "liger", "chunked"}:
@@ -150,6 +158,21 @@ class GQAAttention(nn.Module):
         self.sink_logits = nn.Parameter(torch.zeros(cfg.n_heads))
 
         self.out_proj = nn.Linear(self.q_width, cfg.d_model, bias=False)
+        self.value_lambdas = (
+            nn.Parameter(torch.tensor([1.0, 0.0])) if cfg.value_residual else None
+        )
+        self.gate_proj = None
+        if cfg.gated_attention:
+            with torch.random.fork_rng(devices=[]):
+                self.gate_proj = nn.Linear(cfg.d_model, self.q_width, bias=False)
+            nn.init.zeros_(self.gate_proj.weight)
+            self.gate_proj._skip_init = True
+        self.ln_scale = 1.0
+
+    def _gate(self, out: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        if self.gate_proj is None:
+            return out
+        return out * (2.0 * torch.sigmoid(self.gate_proj(h))).to(out.dtype)
 
     def _use_flash(self, x: torch.Tensor) -> bool:
         if self.cfg.attn_backend == "sdpa":
@@ -168,9 +191,11 @@ class GQAAttention(nn.Module):
                 and x.dtype in {torch.float16, torch.bfloat16})
 
     def forward(self, x: torch.Tensor, local_mask: Optional[torch.Tensor],
-                kv_cache=None, cache_lengths=None) -> torch.Tensor:
+                kv_cache=None, cache_lengths=None, v_first: Optional[torch.Tensor] = None):
         b, t, _ = x.shape
         h = self.norm(x)
+        if self.ln_scale != 1.0:
+            h = h * self.ln_scale
 
         # FlashAttention native layout: [B, T, H, D].
         qkv = self.qkv_proj(h)
@@ -180,6 +205,9 @@ class GQAAttention(nn.Module):
         q = q.view(b, t, self.cfg.n_heads, self.cfg.head_dim)
         k = k.view(b, t, self.cfg.n_kv_heads, self.cfg.head_dim)
         v = v.view(b, t, self.cfg.n_kv_heads, self.cfg.head_dim)
+        if self.value_lambdas is not None and v_first is not None:
+            lam = self.value_lambdas.to(v.dtype)
+            v = lam[0] * v + lam[1] * v_first
 
         # Older RMSNorm implementations can promote activations with FP32 weights.
         q = self.q_norm(q).to(v.dtype)
@@ -191,7 +219,7 @@ class GQAAttention(nn.Module):
                 rotary_cos=self.rope.cos if self.rope is not None else None,
                 rotary_sin=self.rope.sin if self.rope is not None else None,
             )
-            return self.out_proj(out.reshape(b, t, self.q_width))
+            return self.out_proj(self._gate(out.reshape(b, t, self.q_width), h)), v
 
         if self.rope is not None:
             q = self.rope(q)
@@ -219,7 +247,7 @@ class GQAAttention(nn.Module):
             )
             out = out.transpose(1, 2).contiguous().view(b, t, self.q_width)
 
-        return self.out_proj(out)
+        return self.out_proj(self._gate(out, h)), v
 
 
 class ReLU2MLP(nn.Module):
@@ -228,9 +256,13 @@ class ReLU2MLP(nn.Module):
         self.norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
         self.fc1 = nn.Linear(cfg.d_model, cfg.d_ff, bias=False)
         self.fc2 = nn.Linear(cfg.d_ff, cfg.d_model, bias=False)
+        self.ln_scale = 1.0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.fc1(self.norm(x))
+        n = self.norm(x)
+        if self.ln_scale != 1.0:
+            n = n * self.ln_scale
+        h = self.fc1(n)
         h = F.relu(h).square()
         return self.fc2(h)
 
@@ -266,11 +298,13 @@ class MiniPLEBlock(nn.Module):
         local_mask: Optional[torch.Tensor],
         kv_cache=None,
         cache_lengths=None,
-    ) -> torch.Tensor:
-        x = x + self.attn(x, local_mask, kv_cache, cache_lengths).to(x.dtype)
+        v_first: Optional[torch.Tensor] = None,
+    ):
+        attn_out, v = self.attn(x, local_mask, kv_cache, cache_lengths, v_first)
+        x = x + attn_out.to(x.dtype)
         x = x + self.mlp(x).to(x.dtype)
         x = x + self.ple(x, ple).to(x.dtype)
-        return x
+        return x, v
 
 
 class MiniPLE(nn.Module):
@@ -304,7 +338,15 @@ class MiniPLE(nn.Module):
                 for kind in cfg.attention_pattern
             ]
         )
+        if cfg.value_residual:
+            self.blocks[0].attn.value_lambdas = None
+        if cfg.ln_scaling:
+            for index, block in enumerate(self.blocks):
+                block.attn.ln_scale = block.mlp.ln_scale = 1.0 / math.sqrt(index + 1)
         self.final_norm = nn.RMSNorm(cfg.d_model, eps=cfg.rms_eps)
+        self.skip_weights = (
+            nn.Parameter(torch.zeros(cfg.n_layers // 2)) if cfg.unet_skips else None
+        )
 
         # Shared local-causal mask for the portable SDPA fallback only.
         idx = torch.arange(cfg.max_seq_len)
@@ -323,6 +365,8 @@ class MiniPLE(nn.Module):
     @staticmethod
     def _init_weights(module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
+            if getattr(module, "_skip_init", False):
+                return
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
@@ -371,12 +415,23 @@ class MiniPLE(nn.Module):
         layer_ples = self._build_ple(input_ids, token_emb).unbind(dim=2)
         mask = self.local_mask[:t, :t]
 
+        half = self.cfg.n_layers // 2
+        skips = []
+        v_first = None
         for index, (block, layer_ple) in enumerate(zip(self.blocks, layer_ples)):
+            if self.skip_weights is not None and index >= self.cfg.n_layers - half:
+                x = x + self.skip_weights[self.cfg.n_layers - 1 - index].to(x.dtype) * skips.pop()
             if self.cfg.gradient_checkpointing and self.training:
-                x = checkpoint(block, x, layer_ple, mask, use_reentrant=False)
+                x, v = checkpoint(block, x, layer_ple, mask, None, None, v_first,
+                                  use_reentrant=False)
             else:
-                x = block(x, layer_ple, mask,
-                          kv_cache[index] if kv_cache is not None else None, cache_lengths)
+                x, v = block(x, layer_ple, mask,
+                             kv_cache[index] if kv_cache is not None else None,
+                             cache_lengths, v_first)
+            if self.cfg.value_residual and v_first is None:
+                v_first = v
+            if self.skip_weights is not None and index < half:
+                skips.append(x)
 
         hidden = self.final_norm(x).to(x.dtype)
         if cache_lengths is not None:

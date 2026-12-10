@@ -28,7 +28,7 @@ def orthogonalize(matrix: torch.Tensor, steps: int) -> torch.Tensor:
     return x.mT if transpose else x
 
 
-def update_bucket(weights, gradients, buffers, lr, beta, weight_decay, ns_steps):
+def update_bucket(weights, gradients, buffers, lr, beta, weight_decay, ns_steps, cautious=False):
     """One compiled region for momentum, batched NS, decay and weight updates.
 
     Lists contain disjoint logical matrix views of a single shape. Parameters
@@ -38,7 +38,12 @@ def update_bucket(weights, gradients, buffers, lr, beta, weight_decay, ns_steps)
     directions = torch.stack(torch._foreach_lerp(gradients, buffers, beta))
     updates = orthogonalize(directions, ns_steps)
     scale = 0.2 * math.sqrt(max(weights[0].shape))
-    torch._foreach_mul_(weights, 1.0 - lr * weight_decay)
+    if cautious:
+        stacked = torch.stack(weights)
+        mask = (torch.sign(stacked) == torch.sign(updates.to(stacked.dtype))).to(stacked.dtype)
+        torch._foreach_sub_(weights, list((stacked * mask * (lr * weight_decay)).unbind(0)))
+    else:
+        torch._foreach_mul_(weights, 1.0 - lr * weight_decay)
     deltas = updates.float() * (-lr * scale)
     torch._foreach_add_(weights, list(deltas.unbind(0)))
     return updates
@@ -50,7 +55,8 @@ class MuonAdamW(torch.optim.Optimizer):
     def __init__(self, model: nn.Module, *, lr: float, muon_lr: float,
                  weight_decay: float, betas: tuple[float, float],
                  momentum: float = 0.95, ns_steps: int = 5,
-                 compile_ns: bool = False):
+                 compile_ns: bool = False, cautious_weight_decay: bool = False):
+        self._cautious = bool(cautious_weight_decay)
         if lr <= 0 or muon_lr <= 0 or weight_decay < 0:
             raise ValueError("Learning rates must be positive and weight decay nonnegative")
         if not 0 <= momentum < 1 or ns_steps < 1:
@@ -160,7 +166,8 @@ class MuonAdamW(torch.optim.Optimizer):
             # specializations or receive momentum/weight-decay updates.
             kernel = self._update_bucket if len(active) == len(bucket) else update_bucket
             updates = kernel(weights, gradients, buffers, self._lr,
-                             group["momentum"], group["weight_decay"], group["ns_steps"])
+                             group["momentum"], group["weight_decay"], group["ns_steps"],
+                             self._cautious)
             if self.record_diagnostics:
                 scale = 0.2 * math.sqrt(max(weights[0].shape))
                 update_squares.append(updates.float().square().sum() * scale**2)
